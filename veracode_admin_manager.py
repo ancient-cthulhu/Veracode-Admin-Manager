@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Veracode Admin Manager - Manage teams, users, roles and business units via the Identity API."""
 
 from __future__ import annotations
 
 import argparse
 import csv
+import ctypes
 import fnmatch
 import logging
 import os
@@ -17,64 +17,79 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+from urllib.parse import quote
 
+_IMPORT_ERROR: Optional[ImportError] = None
 try:
     import requests
     from requests.adapters import HTTPAdapter
     from urllib3.util.retry import Retry
     from veracode_api_signing.plugin_requests import RequestsAuthPluginVeracodeHMAC
-except ImportError:
-    print("Error: Required packages not installed.")
-    print("Please run: pip install -r requirements.txt")
-    sys.exit(1)
+except ImportError as exc:
+    _IMPORT_ERROR = exc
+    requests = None  # type: ignore[assignment]
+    HTTPAdapter = None  # type: ignore[assignment]
+    Retry = None  # type: ignore[assignment]
+    RequestsAuthPluginVeracodeHMAC = None  # type: ignore[assignment]
 
-logging.basicConfig(level=logging.INFO, format="%(message)s")
+__version__ = "2.1.0"
+
 logger = logging.getLogger(__name__)
 
-
-# Constants
 REQUEST_TIMEOUT = 60
 MAX_RETRIES = 3
 RETRY_BACKOFF_FACTOR = 1.0
 MAX_BACKOFF_SECONDS = 60
 DEFAULT_RETRY_AFTER_SECONDS = 60
+MAX_RETRY_AFTER_SECONDS = 300.0
 RETRYABLE_STATUS = {500, 502, 503, 504}
 
-# Veracode REST API documented limit: 500 calls/minute per IP address.
-# The Identity API is a REST API, so we throttle below that ceiling.
 VERACODE_REST_LIMIT_PER_MINUTE = 500
 VERACODE_REST_SAFETY_MARGIN = 0.90
 VERACODE_REST_EFFECTIVE_LIMIT_PER_MINUTE = int(
     VERACODE_REST_LIMIT_PER_MINUTE * VERACODE_REST_SAFETY_MARGIN
 )
+RATE_LIMIT_BURST_CAP = 15
 
-API_PAGE_SIZE = 100          # Items requested per API page
-PAGE_SIZE = 10               # Items shown per page in the interactive browser
-PREVIEW_LIMIT = 20           # Items listed in confirmation previews
+API_PAGE_SIZE = 500
+PAGE_SIZE = 10
+PREVIEW_LIMIT = 20
 DEFAULT_OUTPUT_DIR = "admin_output"
 
 SCAN_ROLES = {
-    "extsubmitanyscan", "extsubmitstaticscan", "extsubmitdynamicanalysis",
-    "extsubmitmanualscan", "extsubmitdynamicscan", "extsubmitdynamicmpscan",
+    "extsubmitanyscan",
+    "extsubmitstaticscan",
+    "extsubmitdynamicanalysis",
+    "extsubmitmanualscan",
+    "extsubmitdynamicscan",
+    "extsubmitdynamicmpscan",
 }
 
-# User actions that could lock the caller out if applied to itself.
 SELF_PROTECTED_ACTIONS = {"delete", "deactivate", "remove-role", "remove-team"}
 
 USER_ACTIONS = [
-    "list", "add-team", "remove-team", "add-role", "remove-role",
-    "activate", "deactivate", "delete",
+    "list",
+    "add-team",
+    "remove-team",
+    "add-role",
+    "remove-role",
+    "activate",
+    "deactivate",
+    "delete",
 ]
 TEAM_ACTIONS = ["list", "create", "delete"]
 BU_ACTIONS = ["list", "create", "add", "remove", "move", "delete-empty"]
 ROLE_ACTIONS = ["list"]
 
+INPUT_FILE_SUFFIXES = {".txt", ".csv", ".tsv", ".list"}
+FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
+LEADING_FORMULA_CHARS = ("=", "+", "-", "@")
 
-# Data model
+_WINDOWS_ANSI_ENABLED = False
+
 
 @dataclass
 class Result:
-    """Outcome of a single administrative operation."""
     operation: str
     target: str
     status: str
@@ -82,21 +97,19 @@ class Result:
 
 
 class ApiError(Exception):
-    """Raised when a Veracode API call fails."""
-
     def __init__(self, status: Optional[int], message: str) -> None:
         super().__init__(f"HTTP {status}: {message}" if status else message)
         self.status = status
 
 
+class ConfirmationRequiredError(Exception):
+    pass
+
+
 class TokenBucketRateLimiter:
-    """Thread-safe token bucket rate limiter.
-
-    Keeps the client below the REST API limit of 500 requests/minute per IP.
-    The default configuration uses 450 requests/minute (10% safety margin).
-    """
-
     def __init__(self, capacity: int, refill_rate_per_second: float) -> None:
+        if capacity <= 0 or refill_rate_per_second <= 0:
+            raise ValueError("capacity and refill_rate_per_second must be greater than zero")
         self.capacity = float(capacity)
         self.tokens = float(capacity)
         self.refill_rate_per_second = float(refill_rate_per_second)
@@ -104,13 +117,15 @@ class TokenBucketRateLimiter:
         self.lock = threading.Lock()
 
     def acquire(self) -> None:
-        """Block until one request token is available."""
         while True:
             with self.lock:
                 now = time.monotonic()
                 elapsed = now - self.updated_at
                 self.updated_at = now
-                self.tokens = min(self.capacity, self.tokens + elapsed * self.refill_rate_per_second)
+                self.tokens = min(
+                    self.capacity,
+                    self.tokens + elapsed * self.refill_rate_per_second,
+                )
                 if self.tokens >= 1.0:
                     self.tokens -= 1.0
                     return
@@ -119,28 +134,33 @@ class TokenBucketRateLimiter:
 
 
 def parse_retry_after(value: Optional[str]) -> float:
-    """Parse a Retry-After header given as seconds or as an HTTP-date."""
     if not value:
         return float(DEFAULT_RETRY_AFTER_SECONDS)
-    value = value.strip()
+    cleaned = value.strip()
     try:
-        return max(0.0, float(value))
+        seconds = float(cleaned)
+        if seconds == seconds:
+            return min(max(0.0, seconds), MAX_RETRY_AFTER_SECONDS)
     except ValueError:
         pass
     try:
-        retry_dt = parsedate_to_datetime(value)
+        retry_dt = parsedate_to_datetime(cleaned)
         if retry_dt.tzinfo is None:
             retry_dt = retry_dt.replace(tzinfo=timezone.utc)
-        return max(0.0, (retry_dt - datetime.now(timezone.utc)).total_seconds())
-    except Exception:
+        delta = (retry_dt - datetime.now(timezone.utc)).total_seconds()
+        return min(max(0.0, delta), MAX_RETRY_AFTER_SECONDS)
+    except (TypeError, ValueError, OverflowError):
         return float(DEFAULT_RETRY_AFTER_SECONDS)
 
 
-# API client
+def encode_path_id(value: str, label: str = "resource") -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"Missing {label} ID.")
+    return quote(cleaned, safe="")
+
 
 class VeracodeAdminClient:
-    """Client for the Veracode Identity REST API."""
-
     REGIONS: Dict[str, str] = {
         "commercial": "https://api.veracode.com",
         "european": "https://api.veracode.eu",
@@ -154,29 +174,36 @@ class VeracodeAdminClient:
         rate_limit_per_minute: int = VERACODE_REST_EFFECTIVE_LIMIT_PER_MINUTE,
         dry_run: bool = False,
     ) -> None:
+        if _IMPORT_ERROR is not None:
+            raise RuntimeError(
+                "Required packages not installed. Please run: pip install -r requirements.txt"
+            ) from _IMPORT_ERROR
         if rate_limit_per_minute <= 0:
             raise ValueError("rate_limit_per_minute must be greater than zero")
 
-        self.region = region.lower() if region.lower() in self.REGIONS else "commercial"
+        normalized_region = region.lower()
+        if normalized_region not in self.REGIONS:
+            valid = ", ".join(self.REGIONS)
+            raise ValueError(f"Unknown region '{region}'. Valid regions: {valid}")
+
+        self.region = normalized_region
         self.base_url = self.REGIONS[self.region]
         self.dry_run = dry_run
 
         self.session = requests.Session()
         self.session.auth = RequestsAuthPluginVeracodeHMAC()
         self.session.headers.update({
-            "User-Agent": "Veracode-Admin-Manager/2.0",
+            "User-Agent": f"Veracode-Admin-Manager/{__version__}",
             "Accept": "application/json",
             "Content-Type": "application/json",
         })
-        # Retries are handled in request() so they respect the rate limiter
-        # and never replay non-idempotent calls.
         adapter = HTTPAdapter(max_retries=Retry(total=0))
         self.session.mount("https://", adapter)
-        self.session.mount("http://", adapter)
 
         self.rate_limit_per_minute = rate_limit_per_minute
+        burst_capacity = min(rate_limit_per_minute, RATE_LIMIT_BURST_CAP)
         self.rate_limiter = TokenBucketRateLimiter(
-            capacity=rate_limit_per_minute,
+            capacity=burst_capacity,
             refill_rate_per_second=rate_limit_per_minute / 60.0,
         )
         self._cache: Dict[str, List[Dict]] = {}
@@ -185,13 +212,11 @@ class VeracodeAdminClient:
     def __enter__(self) -> "VeracodeAdminClient":
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
 
     def close(self) -> None:
         self.session.close()
-
-    # Low level
 
     @staticmethod
     def _backoff(attempt: int, reason: str) -> None:
@@ -200,14 +225,15 @@ class VeracodeAdminClient:
         time.sleep(wait)
 
     @staticmethod
-    def _error_message(response: requests.Response) -> str:
+    def _error_message(response: Any) -> str:
         detail = ""
         try:
             body = response.json()
             if isinstance(body, dict):
-                errors = body.get("_embedded", {}).get("errors", [])
-                if errors:
-                    detail = errors[0].get("detail") or errors[0].get("title", "")
+                embedded = body.get("_embedded")
+                errors = embedded.get("errors") if isinstance(embedded, dict) else None
+                if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+                    detail = errors[0].get("detail") or errors[0].get("title") or ""
                 else:
                     detail = body.get("message") or body.get("error") or ""
         except ValueError:
@@ -224,6 +250,17 @@ class VeracodeAdminClient:
             return detail or "Resource not found."
         return detail or response.reason or "Request failed."
 
+    def _build_url(self, path: str) -> str:
+        if path.startswith("https://"):
+            if not path.startswith(f"{self.base_url}/"):
+                raise ValueError(f"Refusing request outside configured Veracode base URL: {path}")
+            return path
+        if path.startswith("http://"):
+            raise ValueError("Refusing insecure HTTP request with Veracode credentials.")
+        if not path.startswith("/"):
+            path = f"/{path}"
+        return f"{self.base_url}{self.API_PATH}{path}"
+
     def request(
         self,
         method: str,
@@ -232,20 +269,14 @@ class VeracodeAdminClient:
         params: Optional[Dict] = None,
         payload: Optional[Dict] = None,
     ) -> Any:
-        """Send an authenticated request with throttling and safe retries.
-
-        GET, PUT and DELETE are retried on timeouts, connection errors and
-        transient 5xx. POST is only retried on 429 so a create is never replayed.
-        """
         method = method.upper()
-        url = path if path.startswith("http") else f"{self.base_url}{self.API_PATH}{path}"
+        url = self._build_url(path)
 
         if self.dry_run and method != "GET":
             logger.info("   [DRY RUN] %s %s%s", method, url, f" {params}" if params else "")
             return {"dry_run": True, "method": method, "url": url, "params": params, "payload": payload}
 
         idempotent = method in {"GET", "PUT", "DELETE"}
-        last_exception: Optional[Exception] = None
 
         for attempt in range(MAX_RETRIES + 1):
             self.rate_limiter.acquire()
@@ -254,9 +285,9 @@ class VeracodeAdminClient:
                     method, url, params=params, json=payload, timeout=REQUEST_TIMEOUT
                 )
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
-                last_exception = e
                 if idempotent and attempt < MAX_RETRIES:
-                    self._backoff(attempt, "Timeout" if isinstance(e, requests.exceptions.Timeout) else "Connection error")
+                    reason = "Timeout" if isinstance(e, requests.exceptions.Timeout) else "Connection error"
+                    self._backoff(attempt, reason)
                     continue
                 raise ApiError(None, f"Request failed: {e}") from e
             except requests.exceptions.RequestException as e:
@@ -282,22 +313,21 @@ class VeracodeAdminClient:
                 return {}
             try:
                 return response.json()
-            except ValueError:
-                raise ApiError(response.status_code, f"Invalid JSON response from {path}")
-
-        raise ApiError(None, f"Request failed after {MAX_RETRIES} retries: {last_exception}")
+            except ValueError as e:
+                raise ApiError(response.status_code, f"Invalid JSON response from {path}") from e
 
     @staticmethod
     def items(data: Any, key: str) -> List[Dict]:
-        """Extract a list of items from a HAL or plain response."""
         if isinstance(data, list):
             return data
         if not isinstance(data, dict):
             return []
-        return data.get("_embedded", {}).get(key, data.get(key, data.get("content", []))) or []
+        embedded = data.get("_embedded")
+        if isinstance(embedded, dict) and key in embedded:
+            return embedded.get(key) or []
+        return data.get(key, data.get("content", [])) or []
 
     def get_all(self, path: str, key: str, params: Optional[Dict] = None) -> List[Dict]:
-        """Fetch every page of a collection endpoint."""
         out: List[Dict] = []
         page = 0
         while True:
@@ -307,7 +337,8 @@ class VeracodeAdminClient:
             rows = self.items(data, key)
             out.extend(rows)
 
-            info = data.get("page", {}) if isinstance(data, dict) else {}
+            raw_info = data.get("page") if isinstance(data, dict) else None
+            info = raw_info if isinstance(raw_info, dict) else {}
             total = info.get("total_pages", data.get("totalPages") if isinstance(data, dict) else None)
             if total is not None:
                 if page + 1 >= int(total):
@@ -319,15 +350,12 @@ class VeracodeAdminClient:
             page += 1
         return out
 
-    # Cached collections
-
     def _cached(self, key: str, loader: Callable[[], List[Dict]], refresh: bool) -> List[Dict]:
         if refresh or key not in self._cache:
             self._cache[key] = loader()
         return self._cache[key]
 
     def invalidate(self, *keys: str) -> None:
-        """Drop cached collections so the next read hits the API."""
         for key in keys or list(self._cache):
             self._cache.pop(key, None)
 
@@ -337,40 +365,53 @@ class VeracodeAdminClient:
     def users(self, refresh: bool = False) -> List[Dict]:
         return self._cached("users", lambda: self.get_all("/users", "users"), refresh)
 
+    def users_search(self, *, role_id: str = "", team_id: str = "") -> List[Dict]:
+        params: Dict[str, str] = {}
+        if role_id:
+            params["role_id"] = role_id
+        if team_id:
+            params["team_id"] = team_id
+        return self.get_all("/users/search", "users", params)
+
     def bus(self, refresh: bool = False) -> List[Dict]:
         return self._cached("bus", lambda: self.get_all("/business_units", "business_units"), refresh)
 
     def roles(self, refresh: bool = False) -> List[Dict]:
         return self._cached("roles", lambda: self.get_all("/roles", "roles"), refresh)
 
+    def scan_role_names(self) -> Set[str]:
+        try:
+            roles = self.roles()
+            dynamic = {str(val(r, "role_name")) for r in roles if is_scan_role(r)}
+            dynamic.discard("")
+            if dynamic:
+                return dynamic
+        except ApiError:
+            pass
+        return set(SCAN_ROLES)
+
     def get_user(self, uid: str) -> Dict:
-        return self.request("GET", f"/users/{uid}")
+        return self.request("GET", f"/users/{encode_path_id(uid, 'user')}")
 
     def get_team(self, tid: str) -> Dict:
-        return self.request("GET", f"/teams/{tid}")
+        return self.request("GET", f"/teams/{encode_path_id(tid, 'team')}")
 
     def get_bu(self, bid: str) -> Dict:
-        return self.request("GET", f"/business_units/{bid}")
+        return self.request("GET", f"/business_units/{encode_path_id(bid, 'business unit')}")
 
     def whoami(self) -> Dict:
-        """Return the user or API account that owns the credentials."""
-        user = self._self_user
-        if user is None:
-            user = self.request("GET", "/users/self")
-            self._self_user = user
-        return user
+        if self._self_user is None:
+            self._self_user = self.request("GET", "/users/self")
+        return self._self_user
 
-    def whoami_id(self) -> str:
-        try:
-            return str(val(self.whoami(), "user_id", "id"))
-        except ApiError:
-            return ""
+    def require_whoami_id(self) -> str:
+        uid = str(val(self.whoami(), "user_id", "id")).strip()
+        if not uid:
+            raise ApiError(None, "Could not determine current account ID from /users/self; aborting protected action.")
+        return uid
 
-
-# Data helpers
 
 def val(obj: Any, *names: str, default: Any = "") -> Any:
-    """Return the first non-null field found in obj."""
     if not isinstance(obj, dict):
         return default
     for name in names:
@@ -395,29 +436,44 @@ def is_wildcard(text: str) -> bool:
     return any(ch in text for ch in "*?[")
 
 
-def read_lines(path_or_text: str) -> List[str]:
-    """Read names or IDs from a file path, or from comma/newline separated text."""
+def looks_like_file_path(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped or "," in stripped or "\n" in stripped:
+        return False
+    if stripped.startswith(("./", ".\\", "../", "..\\", "/", "~/", "~\\")):
+        return True
+    if len(stripped) >= 2 and stripped[1] == ":" and stripped[0].isalpha():
+        return True
+    return Path(stripped).suffix.lower() in INPUT_FILE_SUFFIXES
+
+
+def read_lines(path_or_text: str, *, strict_path: bool = True) -> List[str]:
     if not path_or_text:
         return []
     text = path_or_text
+    loaded_file = False
     try:
         p = Path(path_or_text).expanduser()
         if p.is_file():
             text = p.read_text(encoding="utf-8-sig")
+            loaded_file = True
     except (OSError, ValueError):
         pass
+
+    if not loaded_file and strict_path and looks_like_file_path(path_or_text):
+        raise ValueError(f"Input file not found: {path_or_text}")
+
     seen: Set[str] = set()
     out: List[str] = []
     for raw in text.replace(",", "\n").splitlines():
-        x = raw.strip()
-        if x and not x.startswith("#") and x.casefold() not in seen:
-            seen.add(x.casefold())
-            out.append(x)
+        item = raw.strip()
+        if item and not item.startswith("#") and item.casefold() not in seen:
+            seen.add(item.casefold())
+            out.append(item)
     return out
 
 
 def row_keys(row: Dict) -> Set[str]:
-    """All values a user could type to identify a row (ID, name, email)."""
     keys = {row_id(row).casefold(), row_name(row).casefold()}
     email = str(val(row, "email_address"))
     if email:
@@ -426,8 +482,7 @@ def row_keys(row: Dict) -> Set[str]:
     return keys
 
 
-def match_tokens(rows: List[Dict], tokens: Iterable[str]) -> Tuple[List[Dict], List[str]]:
-    """Match exact IDs, names or emails. Returns (matched rows, tokens not found)."""
+def match_tokens_detailed(rows: List[Dict], tokens: Iterable[str]) -> Tuple[List[Dict], List[str], Dict[str, int]]:
     index: Dict[str, List[Dict]] = {}
     for r in rows:
         for k in row_keys(r):
@@ -435,20 +490,30 @@ def match_tokens(rows: List[Dict], tokens: Iterable[str]) -> Tuple[List[Dict], L
     matched: List[Dict] = []
     seen: Set[int] = set()
     missing: List[str] = []
+    ambiguous: Dict[str, int] = {}
     for token in tokens:
         hits = index.get(token.casefold(), [])
         if not hits:
             missing.append(token)
+            continue
+        if len(hits) > 1:
+            ambiguous[token] = len(hits)
         for h in hits:
             if id(h) not in seen:
                 seen.add(id(h))
                 matched.append(h)
+    return matched, missing, ambiguous
+
+
+def match_tokens(rows: List[Dict], tokens: Iterable[str]) -> Tuple[List[Dict], List[str]]:
+    matched, missing, _ = match_tokens_detailed(rows, tokens)
     return matched, missing
 
 
 def wildcard_match(row: Dict, pattern: str) -> bool:
-    pattern = pattern.casefold()
-    return any(fnmatch.fnmatch(k, pattern) for k in (row_name(row).casefold(), str(val(row, "email_address")).casefold()) if k)
+    folded_pattern = pattern.casefold()
+    candidates = (row_name(row).casefold(), str(val(row, "email_address")).casefold())
+    return any(fnmatch.fnmatchcase(k, folded_pattern) for k in candidates if k)
 
 
 def select(
@@ -461,29 +526,31 @@ def select(
     team: str = "",
     active: Optional[bool] = None,
 ) -> List[Dict]:
-    """Filter rows by IDs, pasted names/emails, wildcard, role, team and active state."""
     tokens = [*ids, *pasted]
-    if tokens or wildcard:
-        matched, _ = match_tokens(rows, tokens)
-        matched_ids = {id(r) for r in matched}
-        rows = [r for r in rows if id(r) in matched_ids or (wildcard and wildcard_match(r, wildcard))]
+    if tokens:
+        rows, _ = match_tokens(rows, tokens)
+    if wildcard:
+        rows = [r for r in rows if wildcard_match(r, wildcard)]
     out = []
     for r in rows:
-        if role and role.casefold() not in {str(val(x, "role_name", "name")).casefold() for x in r.get("roles", []) or []}:
-            continue
-        if team and team.casefold() not in {
-            str(v).casefold() for x in r.get("teams", []) or [] for v in (val(x, "team_name"), val(x, "team_id"))
+        if role and role.casefold() not in {
+            str(val(x, "role_name", "name")).casefold() for x in r.get("roles", []) or []
         }:
             continue
-        if active is not None and bool(r.get("active")) != active:
+        if team and team.casefold() not in {
+            str(v).casefold()
+            for x in r.get("teams", []) or []
+            for v in (val(x, "team_name"), val(x, "team_id"))
+        }:
+            continue
+        if active is not None and r.get("active") is not active:
             continue
         out.append(r)
     return out
 
 
 def resolve_one(rows: List[Dict], token: str, label: str) -> Dict:
-    """Resolve a single row by exact ID or case-insensitive name."""
-    matched, _ = match_tokens(rows, [token])
+    matched, _, _ = match_tokens_detailed(rows, [token])
     if not matched:
         raise ValueError(f"{label} '{token}' not found.")
     if len(matched) > 1:
@@ -492,19 +559,22 @@ def resolve_one(rows: List[Dict], token: str, label: str) -> Dict:
 
 
 def resolve_many(rows: List[Dict], tokens: List[str], label: str) -> List[Dict]:
-    matched, missing = match_tokens(rows, tokens)
+    matched, missing, ambiguous = match_tokens_detailed(rows, tokens)
     if missing:
         raise ValueError(f"{label}(s) not found: {', '.join(missing)}")
+    if ambiguous:
+        details = ", ".join(f"'{tok}' ({count} matches)" for tok, count in ambiguous.items())
+        raise ValueError(f"Ambiguous {label.lower()}(s): {details}. Use UUIDs instead.")
     return matched
 
 
-def validate_roles(roles: Iterable[str]) -> List[str]:
-    """Check key Veracode role dependencies."""
-    roles = set(roles)
+def validate_roles(roles: Iterable[str], scan_roles: Optional[Set[str]] = None) -> List[str]:
+    role_set = set(roles)
+    valid_scan_roles = scan_roles if scan_roles is not None else SCAN_ROLES
     errors = []
-    if ("extseclead" in roles or "extcreator" in roles) and not roles & SCAN_ROLES:
+    if ("extseclead" in role_set or "extcreator" in role_set) and not role_set & valid_scan_roles:
         errors.append("extseclead/extcreator requires at least one scan submission role")
-    if "deletescans" in roles and not roles & {"extseclead", "extcreator"}:
+    if "deletescans" in role_set and not role_set & {"extseclead", "extcreator"}:
         errors.append("deletescans requires extseclead or extcreator")
     return errors
 
@@ -518,8 +588,6 @@ def progress(i: int, total: int, text: str) -> None:
         logger.info("   [%d/%d] %s", i, total, text)
 
 
-# Operations
-
 def teams_create(c: VeracodeAdminClient, names: List[str]) -> List[Result]:
     existing = {row_name(x).casefold() for x in c.teams()}
     results = []
@@ -532,9 +600,10 @@ def teams_create(c: VeracodeAdminClient, names: List[str]) -> List[Result]:
             c.request("POST", "/teams", payload={"team_name": name})
             results.append(Result("team-create", name, ok_status(c)))
             existing.add(name.casefold())
-        except Exception as e:
+        except (ApiError, ValueError) as e:
             results.append(Result("team-create", name, "failed", str(e)))
-    c.invalidate("teams")
+    if not c.dry_run:
+        c.invalidate("teams")
     return results
 
 
@@ -544,12 +613,35 @@ def teams_delete(c: VeracodeAdminClient, rows: List[Dict]) -> List[Result]:
         name, tid = row_name(r), row_id(r)
         progress(i, len(rows), name)
         try:
-            c.request("DELETE", f"/teams/{tid}")
+            c.request("DELETE", f"/teams/{encode_path_id(tid, 'team')}")
             results.append(Result("team-delete", name, ok_status(c)))
-        except Exception as e:
+        except (ApiError, ValueError) as e:
             results.append(Result("team-delete", name, "failed", str(e)))
-    c.invalidate("teams", "bus", "users")
+    if not c.dry_run:
+        c.invalidate("teams", "bus", "users")
     return results
+
+
+def _build_team_map(user: Dict) -> Dict[str, Dict[str, Any]]:
+    teams: Dict[str, Dict[str, Any]] = {}
+    for entry in user.get("teams", []) or []:
+        tid = str(val(entry, "team_id")).strip()
+        if not tid:
+            continue
+        team_obj: Dict[str, Any] = {"team_id": tid}
+        if entry.get("relationship") is not None:
+            team_obj["relationship"] = entry["relationship"]
+        teams[tid] = team_obj
+    return teams
+
+
+def _build_role_map(user: Dict) -> Dict[str, Dict[str, str]]:
+    roles: Dict[str, Dict[str, str]] = {}
+    for entry in user.get("roles", []) or []:
+        role_name = str(val(entry, "role_name")).strip()
+        if role_name:
+            roles[role_name] = {"role_name": role_name}
+    return roles
 
 
 def users_modify(
@@ -559,29 +651,27 @@ def users_modify(
     value: Optional[str] = None,
     value_label: str = "",
 ) -> List[Result]:
-    """Apply one action to many users.
-
-    Teams and roles are sent as the complete resulting list with partial=true.
-    """
     if action in {"add-team", "remove-team", "add-role", "remove-role"} and not value:
         raise ValueError(f"users {action} requires a team or role value.")
     key: str = value or ""
-    me = c.whoami_id() if action in SELF_PROTECTED_ACTIONS else ""
+    me = c.require_whoami_id() if action in SELF_PROTECTED_ACTIONS else ""
+    scan_roles = c.scan_role_names() if action in {"add-role", "remove-role"} else None
     op = f"user-{action}"
     label = value_label or key
     results = []
 
     for i, summary in enumerate(rows, 1):
-        uid = str(val(summary, "user_id", "id"))
-        name = str(val(summary, "user_name", "email_address", default=uid))
+        uid = str(val(summary, "user_id", "id")).strip()
+        name = str(val(summary, "user_name", "email_address", default=uid or "Unknown"))
         progress(i, len(rows), name)
         try:
+            encoded_uid = encode_path_id(uid, "user")
             if me and uid == me:
                 results.append(Result(op, name, "skipped", "refusing to modify the account running this tool"))
                 continue
 
             if action == "delete":
-                c.request("DELETE", f"/users/{uid}")
+                c.request("DELETE", f"/users/{encoded_uid}")
                 results.append(Result(op, name, ok_status(c)))
                 continue
 
@@ -590,13 +680,13 @@ def users_modify(
 
             if action in {"activate", "deactivate"}:
                 want = action == "activate"
-                if bool(user.get("active")) == want:
+                if user.get("active") is want:
                     results.append(Result(op, name, "skipped", f"already {'active' if want else 'inactive'}"))
                     continue
                 payload["active"] = want
 
             elif action in {"add-team", "remove-team"}:
-                teams = {str(val(x, "team_id")): {"team_id": val(x, "team_id")} for x in user.get("teams", []) or []}
+                teams = _build_team_map(user)
                 if action == "add-team":
                     if key in teams:
                         results.append(Result(op, name, "skipped", f"already a member of {label}"))
@@ -610,7 +700,7 @@ def users_modify(
                 payload["teams"] = list(teams.values())
 
             elif action in {"add-role", "remove-role"}:
-                roles = {str(val(x, "role_name")): {"role_name": val(x, "role_name")} for x in user.get("roles", []) or []}
+                roles = _build_role_map(user)
                 if action == "add-role":
                     if key in roles:
                         results.append(Result(op, name, "skipped", f"already has {key}"))
@@ -621,7 +711,7 @@ def users_modify(
                         results.append(Result(op, name, "skipped", f"does not have {key}"))
                         continue
                     roles.pop(key)
-                errors = validate_roles(roles)
+                errors = validate_roles(roles, scan_roles=scan_roles)
                 if errors:
                     raise ValueError("; ".join(errors))
                 payload["roles"] = list(roles.values())
@@ -629,12 +719,13 @@ def users_modify(
             else:
                 raise ValueError(f"Unknown user action: {action}")
 
-            c.request("PUT", f"/users/{uid}", params={"partial": "true"}, payload=payload)
+            c.request("PUT", f"/users/{encoded_uid}", params={"partial": "true"}, payload=payload)
             results.append(Result(op, name, ok_status(c), label))
-        except Exception as e:
+        except (ApiError, ValueError) as e:
             results.append(Result(op, name, "failed", str(e)))
 
-    c.invalidate("users", "teams")
+    if not c.dry_run:
+        c.invalidate("users", "teams")
     return results
 
 
@@ -650,10 +741,63 @@ def bu_create(c: VeracodeAdminClient, names: List[str]) -> List[Result]:
             c.request("POST", "/business_units", payload={"bu_name": name})
             results.append(Result("bu-create", name, ok_status(c)))
             existing.add(name.casefold())
-        except Exception as e:
+        except (ApiError, ValueError) as e:
             results.append(Result("bu-create", name, "failed", str(e)))
-    c.invalidate("bus")
+    if not c.dry_run:
+        c.invalidate("bus")
     return results
+
+
+def _bu_assign_tracked(
+    c: VeracodeAdminClient,
+    bu_id: str,
+    team_ids: List[str],
+    remove: bool = False,
+    bu_label: str = "",
+) -> Tuple[Result, List[str]]:
+    op = "bu-remove-teams" if remove else "bu-add-teams"
+    label = bu_label or bu_id
+    try:
+        encoded_bu_id = encode_path_id(bu_id, "business unit")
+        bu = c.get_bu(bu_id)
+        current: Dict[str, Dict[str, str]] = {}
+        for entry in bu.get("teams", []) or []:
+            tid = str(val(entry, "team_id")).strip()
+            if tid:
+                current[tid] = {"team_id": tid}
+        changed: List[str] = []
+        unchanged: List[str] = []
+        for raw_tid in team_ids:
+            tid = raw_tid.strip()
+            if not tid:
+                continue
+            if remove:
+                if current.pop(tid, None) is not None:
+                    changed.append(tid)
+                else:
+                    unchanged.append(tid)
+            elif tid in current:
+                unchanged.append(tid)
+            else:
+                current[tid] = {"team_id": tid}
+                changed.append(tid)
+        if not changed:
+            return Result(op, label, "skipped", "no changes needed"), []
+        c.request(
+            "PUT",
+            f"/business_units/{encoded_bu_id}",
+            params={"partial": "true"},
+            payload={"teams": list(current.values())},
+        )
+        detail = f"{len(changed)} team(s)"
+        if unchanged:
+            detail += f", {len(unchanged)} already {'absent' if remove else 'present'}"
+        return Result(op, label, ok_status(c), detail), changed
+    except (ApiError, ValueError) as e:
+        return Result(op, label, "failed", str(e)), []
+    finally:
+        if not c.dry_run:
+            c.invalidate("bus", "teams")
 
 
 def bu_assign(
@@ -663,32 +807,8 @@ def bu_assign(
     remove: bool = False,
     bu_label: str = "",
 ) -> List[Result]:
-    """Add or remove teams on a business unit."""
-    op = "bu-remove-teams" if remove else "bu-add-teams"
-    label = bu_label or bu_id
-    try:
-        bu = c.get_bu(bu_id)
-        current = {str(val(x, "team_id")): {"team_id": val(x, "team_id")} for x in bu.get("teams", []) or []}
-        changed, unchanged = [], []
-        for tid in team_ids:
-            if remove:
-                (changed if current.pop(tid, None) is not None else unchanged).append(tid)
-            elif tid in current:
-                unchanged.append(tid)
-            else:
-                current[tid] = {"team_id": tid}
-                changed.append(tid)
-        if not changed:
-            return [Result(op, label, "skipped", "no changes needed")]
-        c.request("PUT", f"/business_units/{bu_id}", params={"partial": "true"}, payload={"teams": list(current.values())})
-        detail = f"{len(changed)} team(s)"
-        if unchanged:
-            detail += f", {len(unchanged)} already {'absent' if remove else 'present'}"
-        return [Result(op, label, ok_status(c), detail)]
-    except Exception as e:
-        return [Result(op, label, "failed", str(e))]
-    finally:
-        c.invalidate("bus", "teams")
+    result, _ = _bu_assign_tracked(c, bu_id, team_ids, remove=remove, bu_label=bu_label)
+    return [result]
 
 
 def bu_move(
@@ -699,57 +819,79 @@ def bu_move(
     source_label: str = "",
     target_label: str = "",
 ) -> List[Result]:
-    """Move teams from one business unit to another."""
-    removed = bu_assign(c, source, team_ids, True, source_label)
-    if removed[0].status == "failed":
-        return removed + [Result("bu-add-teams", target_label or target, "skipped", "source removal failed")]
-    added = bu_assign(c, target, team_ids, False, target_label)
-    if added[0].status == "failed" and removed[0].status == "success":
-        added[0].detail += " | teams were removed from source; re-add them or retry the move"
-    return removed + added
+    if source.strip() == target.strip():
+        raise ValueError("Source and target business units must be different.")
+
+    removed_result, moved_ids = _bu_assign_tracked(c, source, team_ids, remove=True, bu_label=source_label)
+    target_name = target_label or target
+    if removed_result.status == "failed":
+        return [removed_result, Result("bu-add-teams", target_name, "skipped", "source removal failed")]
+    if not moved_ids:
+        return [removed_result, Result("bu-add-teams", target_name, "skipped", "no selected teams found in source")]
+
+    added_result, _ = _bu_assign_tracked(c, target, moved_ids, remove=False, bu_label=target_label)
+    if added_result.status == "failed" and removed_result.status == "success":
+        rollback_result, _ = _bu_assign_tracked(c, source, moved_ids, remove=False, bu_label=source_label)
+        if rollback_result.status == "success":
+            added_result.detail += " | rolled back: restored removed teams to source"
+        else:
+            added_result.detail += (
+                f" | rollback to source failed ({rollback_result.detail}); "
+                "re-add teams to source or retry the move"
+            )
+    return [removed_result, added_result]
 
 
 def bu_delete_empty(c: VeracodeAdminClient, rows: List[Dict]) -> List[Result]:
     results = []
     for i, r in enumerate(rows, 1):
-        bid, name = str(val(r, "bu_id", "id")), str(val(r, "bu_name", "name"))
+        bid, name = str(val(r, "bu_id", "id")).strip(), str(val(r, "bu_name", "name"))
         progress(i, len(rows), name)
         try:
+            encoded_bid = encode_path_id(bid, "business unit")
             full = c.get_bu(bid)
             if full.get("teams"):
                 results.append(Result("bu-delete", name, "skipped", f"not empty ({len(full['teams'])} team(s))"))
                 continue
-            c.request("DELETE", f"/business_units/{bid}")
+            c.request("DELETE", f"/business_units/{encoded_bid}")
             results.append(Result("bu-delete", name, ok_status(c)))
-        except Exception as e:
+        except (ApiError, ValueError) as e:
             results.append(Result("bu-delete", name, "failed", str(e)))
-    c.invalidate("bus")
+    if not c.dry_run:
+        c.invalidate("bus")
     return results
 
-
-# Output
 
 def timestamp() -> str:
     return datetime.now().strftime("%Y%m%d_%H%M%S")
 
 
 def csv_safe(value: Any) -> str:
-    """Neutralise spreadsheet formula injection in exported cells."""
     s = "" if value is None else str(value)
-    return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s
+    if s[:1] in FORMULA_PREFIXES or s.lstrip()[:1] in LEADING_FORMULA_CHARS:
+        return "'" + s
+    return s
 
 
 def write_csv(path: Path, fieldnames: List[str], rows: Iterable[Dict]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    base, n = path, 1
-    while path.exists():  # Never overwrite an earlier log from the same second
-        path = base.with_name(f"{base.stem}_{n}{base.suffix}")
-        n += 1
-    with path.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=fieldnames)
-        w.writeheader()
+    base = path
+    n = 1
+    fd: Optional[int] = None
+    while True:
+        try:
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            break
+        except FileExistsError:
+            path = base.with_name(f"{base.stem}_{n}{base.suffix}")
+            n += 1
+    with os.fdopen(fd, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
         for r in rows:
-            w.writerow({k: csv_safe(r.get(k, "")) for k in fieldnames})
+            writer.writerow({k: csv_safe(r.get(k, "")) for k in fieldnames})
+    if os.name != "nt":
+        os.chmod(path, 0o600)
     return path
 
 
@@ -838,8 +980,11 @@ def print_results(results: List[Result]) -> None:
     if not results:
         print("  Nothing to do.")
         return
-    print_table(["operation", "target", "status", "detail"],
-                [[r.operation, r.target, r.status.upper(), r.detail] for r in results], max_width=60)
+    print_table(
+        ["operation", "target", "status", "detail"],
+        [[r.operation, r.target, r.status.upper(), r.detail] for r in results],
+        max_width=60,
+    )
     counts = summarize(results)
     order = ["success", "dry-run", "skipped", "failed"]
     parts = [f"{counts[k]} {k}" for k in order if counts.get(k)]
@@ -852,17 +997,29 @@ def is_scan_role(role: Dict) -> bool:
 
 
 def credentials_present() -> bool:
-    return bool(os.environ.get("VERACODE_API_KEY_ID")) or os.path.exists(
-        os.path.expanduser(os.path.join("~", ".veracode", "credentials"))
-    )
+    has_env = bool(os.environ.get("VERACODE_API_KEY_ID") and os.environ.get("VERACODE_API_KEY_SECRET"))
+    creds_file = os.path.expanduser(os.path.join("~", ".veracode", "credentials"))
+    return has_env or os.path.isfile(creds_file)
 
 
-# UI Helper Functions
+def _enable_windows_ansi() -> None:
+    global _WINDOWS_ANSI_ENABLED
+    if _WINDOWS_ANSI_ENABLED or os.name != "nt":
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.GetStdHandle(-11)
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+    except Exception:
+        pass
+    _WINDOWS_ANSI_ENABLED = True
+
 
 def clear_screen() -> None:
-    """Clear the terminal screen."""
     if os.name == "nt":
-        os.system("")  # Enables ANSI escape handling on Windows 10+
+        _enable_windows_ansi()
     print("\033[2J\033[H", end="", flush=True)
 
 
@@ -913,11 +1070,8 @@ def confirm_typed(word: str) -> bool:
     return ask(f"Type {word} to continue: ") == word
 
 
-# Interactive Browser
-
 @dataclass
 class BrowserState:
-    """State for the interactive browser."""
     items: List[Dict]
     filtered_items: List[Dict] = field(default_factory=list)
     selected: List[Dict] = field(default_factory=list)
@@ -931,14 +1085,6 @@ class BrowserState:
 
 
 class ItemBrowser:
-    """Interactive browser for selecting items with filtering and pagination.
-
-    Modes:
-      single  - pick one item
-      multi   - build a selection (allow_multi=True)
-      view    - browse and open item details (view_fn given)
-    """
-
     def __init__(
         self,
         items: List[Dict],
@@ -971,7 +1117,7 @@ class ItemBrowser:
     @property
     def display_items(self) -> List[Dict]:
         start = self.state.page * PAGE_SIZE
-        return self.state.filtered_items[start:start + PAGE_SIZE]
+        return self.state.filtered_items[start : start + PAGE_SIZE]
 
     @property
     def blocked_count(self) -> int:
@@ -1028,9 +1174,13 @@ class ItemBrowser:
         print("  [0] " + ("Back" if self.view_fn else "Cancel"))
 
     def matches(self, item: Dict, text: str) -> bool:
-        haystacks = [self.name_fn(item).casefold(), self.subtitle_fn(item).casefold(), self.id_fn(item).casefold()]
+        haystacks = [
+            self.name_fn(item).casefold(),
+            self.subtitle_fn(item).casefold(),
+            self.id_fn(item).casefold(),
+        ]
         if is_wildcard(text):
-            return any(fnmatch.fnmatch(h, text) for h in haystacks if h)
+            return any(fnmatch.fnmatchcase(h, text) for h in haystacks if h)
         return any(text in h for h in haystacks)
 
     def apply_filter(self, text: str) -> None:
@@ -1076,19 +1226,33 @@ class ItemBrowser:
     def add_all_filtered(self) -> None:
         added = sum(1 for item in self.state.filtered_items if self._add(item, announce=False))
         blocked = self.blocked_count
-        print(f"  Added {added} item(s). Total: {len(self.state.selected)}" if added else "  All eligible items already selected.")
+        print(
+            f"  Added {added} item(s). Total: {len(self.state.selected)}"
+            if added
+            else "  All eligible items already selected."
+        )
         if blocked:
             print(f"  Skipped {blocked} [{self.blocked_label}] item(s).")
 
     def load_list(self) -> None:
         source = ask("  File path or comma-separated names/emails/IDs: ")
-        tokens = read_lines(source)
+        try:
+            tokens = read_lines(source)
+        except ValueError as e:
+            print(f"  {e}")
+            return
         if not tokens:
             print("  Nothing to load.")
             return
-        matched, missing = match_tokens(self.items, tokens)
+        matched, missing, ambiguous = match_tokens_detailed(self.items, tokens)
+        blocked_hits = sum(1 for item in matched if self.blocked_fn(item))
         added = sum(1 for item in matched if self._add(item, announce=False))
         print(f"  Matched {len(matched)} of {len(tokens)}; added {added}. Total: {len(self.state.selected)}")
+        if blocked_hits:
+            print(f"  Skipped {blocked_hits} [{self.blocked_label}] item(s).")
+        if ambiguous:
+            details = ", ".join(f"{tok} ({cnt})" for tok, cnt in ambiguous.items())
+            print(f"  Ambiguous matches included: {details}")
         if missing:
             print(f"  Not found ({len(missing)}): {', '.join(missing[:10])}{' ...' if len(missing) > 10 else ''}")
 
@@ -1158,14 +1322,23 @@ class ItemBrowser:
                         continue
                 return None
 
-            if cmd == "N" and self.state.page < self.total_pages - 1:
-                self.state.page += 1
+            if cmd == "N":
+                if self.state.page < self.total_pages - 1:
+                    self.state.page += 1
+                else:
+                    print("  Already on the last page.")
                 continue
-            if cmd == "P" and self.state.page > 0:
-                self.state.page -= 1
+            if cmd == "P":
+                if self.state.page > 0:
+                    self.state.page -= 1
+                else:
+                    print("  Already on the first page.")
                 continue
-            if cmd == "C" and self.state.filter_str:
-                self.clear_filter()
+            if cmd == "C":
+                if self.state.filter_str:
+                    self.clear_filter()
+                else:
+                    print("  No active filter.")
                 continue
 
             if self.allow_multi:
@@ -1214,8 +1387,6 @@ class ItemBrowser:
             self.apply_filter(choice)
 
 
-# Per-type browser settings
-
 def user_subtitle(r: Dict) -> str:
     parts = [str(val(r, "email_address"))]
     if r.get("active") is False:
@@ -1236,14 +1407,17 @@ def role_subtitle(r: Dict) -> str:
     return ("scan type | " if is_scan_role(r) else "") + desc
 
 
-SUBTITLES = {"user": user_subtitle, "team": team_subtitle, "business unit": bu_subtitle, "role": role_subtitle}
+SUBTITLES = {
+    "user": user_subtitle,
+    "team": team_subtitle,
+    "business unit": bu_subtitle,
+    "role": role_subtitle,
+}
 
 
 def browse(items: List[Dict], kind: str, **kwargs: Any) -> Optional[List[Dict]]:
     return ItemBrowser(items, kind, subtitle_fn=SUBTITLES.get(kind), **kwargs).run()
 
-
-# Detail views
 
 def print_fields(pairs: List[Tuple[str, Any]]) -> None:
     width = max(len(k) for k, _ in pairs)
@@ -1255,7 +1429,7 @@ def print_fields(pairs: List[Tuple[str, Any]]) -> None:
 def view_user(c: VeracodeAdminClient, row: Dict) -> None:
     try:
         u = c.get_user(str(val(row, "user_id", "id")))
-    except ApiError as e:
+    except (ApiError, ValueError) as e:
         print_error(str(e))
         return pause()
     print_section(f"User: {val(u, 'user_name')}")
@@ -1275,15 +1449,16 @@ def view_user(c: VeracodeAdminClient, row: Dict) -> None:
 def view_team(c: VeracodeAdminClient, row: Dict) -> None:
     try:
         t = c.get_team(row_id(row))
-    except ApiError as e:
+    except (ApiError, ValueError) as e:
         print_error(str(e))
         return pause()
-    members = t.get("users") or []
+    raw_members = t.get("users")
+    members = raw_members if isinstance(raw_members, list) else []
     print_section(f"Team: {val(t, 'team_name')}")
     print_fields([
         ("Team ID", val(t, "team_id")),
         ("Business unit", val(t.get("business_unit") or {}, "bu_name")),
-        ("Members", len(members) if isinstance(members, list) else ""),
+        ("Members", len(members)),
     ])
     for m in members[:PREVIEW_LIMIT]:
         print(f"    - {val(m, 'user_name', 'email_address')}")
@@ -1295,10 +1470,11 @@ def view_team(c: VeracodeAdminClient, row: Dict) -> None:
 def view_bu(c: VeracodeAdminClient, row: Dict) -> None:
     try:
         b = c.get_bu(str(val(row, "bu_id", "id")))
-    except ApiError as e:
+    except (ApiError, ValueError) as e:
         print_error(str(e))
         return pause()
-    teams = b.get("teams") or []
+    raw_teams = b.get("teams")
+    teams = raw_teams if isinstance(raw_teams, list) else []
     print_section(f"Business unit: {val(b, 'bu_name', 'name')}")
     print_fields([("BU ID", val(b, "bu_id", "id")), ("Teams", len(teams))])
     for t in teams:
@@ -1317,11 +1493,7 @@ def view_role(_: VeracodeAdminClient, row: Dict) -> None:
     pause()
 
 
-# Interactive flows
-
 class Session:
-    """Interactive session state."""
-
     def __init__(self, client: VeracodeAdminClient, output_dir: str) -> None:
         self.c = client
         self.output_dir = output_dir
@@ -1390,7 +1562,6 @@ def print_menu(title: str, options: List[str], back_label: str = "Back") -> None
 
 
 def menu_choice(s: Session, title: str, options: List[str]) -> int:
-    """Show a submenu and return the chosen option number (0 = back)."""
     while True:
         clear_screen()
         print_header(s)
@@ -1401,8 +1572,6 @@ def menu_choice(s: Session, title: str, options: List[str]) -> int:
         print_error(f"Invalid choice. Please enter 0-{len(options)}.")
         pause()
 
-
-# Teams
 
 def teams_menu(s: Session) -> None:
     c = s.c
@@ -1419,7 +1588,12 @@ def teams_menu(s: Session) -> None:
                 browse(teams, "team", view_fn=lambda r: view_team(c, r))
 
         elif choice == 2:
-            names = read_lines(ask("File path or comma-separated team names: "))
+            try:
+                names = read_lines(ask("File path or comma-separated team names: "))
+            except ValueError as e:
+                print_error(str(e))
+                pause()
+                continue
             if not names:
                 s.cancelled("No team names provided.")
                 continue
@@ -1451,8 +1625,6 @@ def teams_menu(s: Session) -> None:
                 s.export("team", teams)
 
 
-# Users
-
 USER_MENU = [
     ("List users", "list"),
     ("Add users to a team", "add-team"),
@@ -1475,17 +1647,48 @@ def pick_team(s: Session, prompt: str) -> Optional[Dict]:
     return picked[0] if picked else None
 
 
-def pick_role(s: Session, prompt: str) -> Optional[str]:
+def pick_role(s: Session, prompt: str) -> Optional[Tuple[str, str]]:
     print("Fetching roles...")
     try:
         roles = s.c.roles()
     except ApiError as e:
         print_warning(f"Could not load roles ({e}). Enter the role short name manually.")
         name = ask("Role short name (e.g. extcreator): ")
-        return name or None
+        return (name, "") if name else None
     print(f"\n{prompt}")
     picked = browse(roles, "role")
-    return str(val(picked[0], "role_name")) if picked else None
+    if not picked:
+        return None
+    return str(val(picked[0], "role_name")), str(val(picked[0], "role_id", "id"))
+
+
+def fetch_users_for_filter(
+    c: VeracodeAdminClient,
+    *,
+    role: str = "",
+    team: str = "",
+) -> Tuple[List[Dict], str, str]:
+    users = c.users()
+    remaining_role = role
+    remaining_team = team
+
+    need_role_search = bool(role) and not any("roles" in u for u in users)
+    need_team_search = bool(team) and not any("teams" in u for u in users)
+    if not (need_role_search or need_team_search):
+        return users, remaining_role, remaining_team
+
+    role_id = ""
+    team_id = ""
+    if need_role_search:
+        role_row = resolve_one(c.roles(), role, "Role")
+        role_id = str(val(role_row, "role_id", "id"))
+        remaining_role = ""
+    if need_team_search:
+        team_row = resolve_one(c.teams(), team, "Team")
+        team_id = row_id(team_row)
+        remaining_team = ""
+
+    return c.users_search(role_id=role_id, team_id=team_id), remaining_role, remaining_team
 
 
 def users_menu(s: Session) -> None:
@@ -1519,22 +1722,47 @@ def users_menu(s: Session) -> None:
                 s.cancelled("No team selected.")
                 continue
             value, value_label = row_id(team), row_name(team)
-            if action == "remove-team" and any("teams" in u for u in users):
-                members = select(users, team=value) or select(users, team=value_label)
-                if members:
-                    candidates = members
+            if action == "remove-team":
+                if any("teams" in u for u in users):
+                    members = select(users, team=value) or select(users, team=value_label)
+                    if members:
+                        candidates = members
+                else:
+                    try:
+                        members = c.users_search(team_id=value)
+                        if members:
+                            candidates = members
+                    except ApiError:
+                        pass
         elif action in {"add-role", "remove-role"}:
-            value = pick_role(s, "Select the role:")
-            if not value:
+            picked_role = pick_role(s, "Select the role:")
+            if not picked_role:
                 s.cancelled("No role selected.")
                 continue
+            value, role_id = picked_role
             value_label = value
-            if action == "remove-role" and any("roles" in u for u in users):
-                holders = select(users, role=value)
-                if holders:
-                    candidates = holders
+            if action == "remove-role":
+                if any("roles" in u for u in users):
+                    holders = select(users, role=value)
+                    if holders:
+                        candidates = holders
+                elif role_id:
+                    try:
+                        holders = c.users_search(role_id=role_id)
+                        if holders:
+                            candidates = holders
+                    except ApiError:
+                        pass
 
-        me = c.whoami_id() if action in SELF_PROTECTED_ACTIONS else ""
+        me = ""
+        if action in SELF_PROTECTED_ACTIONS:
+            try:
+                me = c.require_whoami_id()
+            except ApiError as e:
+                print_error(str(e))
+                pause()
+                continue
+
         selected = browse(
             candidates,
             "user",
@@ -1549,7 +1777,11 @@ def users_menu(s: Session) -> None:
             continue
 
         target = f" -> {value_label}" if value_label else ""
-        s.preview(selected, f"Users to {action.upper()}{target}", lambda r: f"{val(r, 'user_name')}  {val(r, 'email_address')}")
+        s.preview(
+            selected,
+            f"Users to {action.upper()}{target}",
+            lambda r: f"{val(r, 'user_name')}  {val(r, 'email_address')}",
+        )
 
         if action == "delete":
             ok = confirm_typed("DELETE")
@@ -1563,15 +1795,13 @@ def users_menu(s: Session) -> None:
         s.finish(users_modify(c, selected, action, value, value_label))
 
 
-# Business units
-
 def pick_bu(s: Session, prompt: str, exclude_id: str = "") -> Optional[Dict]:
     bus = s.fetch("business units", s.c.bus)
     if not bus:
         return None
-    bus = [b for b in bus if str(val(b, "bu_id", "id")) != exclude_id]
+    bus = [b for b in bus if row_id(b) != exclude_id]
     print(f"\n{prompt}")
-    picked = browse(bus, "business unit", id_fn=lambda r: str(val(r, "bu_id", "id")))
+    picked = browse(bus, "business unit", id_fn=row_id)
     return picked[0] if picked else None
 
 
@@ -1586,7 +1816,6 @@ def bu_menu(s: Session) -> None:
         "Delete empty business units",
         "Export business units to CSV",
     ]
-    bu_id = lambda r: str(val(r, "bu_id", "id"))  # noqa: E731
 
     while True:
         choice = menu_choice(s, "BUSINESS UNITS", options)
@@ -1597,10 +1826,15 @@ def bu_menu(s: Session) -> None:
         if choice == 1:
             bus = s.fetch("business units", c.bus)
             if bus is not None:
-                browse(bus, "business unit", id_fn=bu_id, view_fn=lambda r: view_bu(c, r))
+                browse(bus, "business unit", id_fn=row_id, view_fn=lambda r: view_bu(c, r))
 
         elif choice == 2:
-            names = read_lines(ask("File path or comma-separated business unit names: "))
+            try:
+                names = read_lines(ask("File path or comma-separated business unit names: "))
+            except ValueError as e:
+                print_error(str(e))
+                pause()
+                continue
             if not names:
                 s.cancelled("No names provided.")
                 continue
@@ -1622,7 +1856,7 @@ def bu_menu(s: Session) -> None:
             target = pick_bu(
                 s,
                 "Select the TARGET business unit:" if choice != 4 else "Select the business unit:",
-                exclude_id=bu_id(source) if source else "",
+                exclude_id=row_id(source) if source else "",
             )
             if not target:
                 s.cancelled("No business unit selected.")
@@ -1635,7 +1869,7 @@ def bu_menu(s: Session) -> None:
             anchor = source if choice == 5 else target if choice == 4 else None
             if anchor is not None:
                 try:
-                    in_bu = {str(val(t, "team_id")) for t in c.get_bu(bu_id(anchor)).get("teams", []) or []}
+                    in_bu = {str(val(t, "team_id")) for t in c.get_bu(row_id(anchor)).get("teams", []) or []}
                     narrowed = [t for t in teams if row_id(t) in in_bu]
                     if narrowed:
                         pool = narrowed
@@ -1659,17 +1893,18 @@ def bu_menu(s: Session) -> None:
                 continue
 
             if source is not None:
-                s.finish(bu_move(c, bu_id(source), bu_id(target), tids, row_name(source), row_name(target)))
+                s.finish(bu_move(c, row_id(source), row_id(target), tids, row_name(source), row_name(target)))
             else:
-                s.finish(bu_assign(c, bu_id(target), tids, remove=choice == 4, bu_label=row_name(target)))
+                s.finish(bu_assign(c, row_id(target), tids, remove=choice == 4, bu_label=row_name(target)))
 
         elif choice == 6:
             bus = s.fetch("business units", c.bus)
             if bus is None:
                 continue
             selected = browse(
-                bus, "business unit",
-                id_fn=bu_id,
+                bus,
+                "business unit",
+                id_fn=row_id,
                 allow_multi=True,
                 blocked_fn=lambda r: bool(r.get("teams")),
                 blocked_label="NOT EMPTY",
@@ -1690,21 +1925,23 @@ def bu_menu(s: Session) -> None:
                 s.export("business unit", bus)
 
 
-# Roles
-
 def roles_menu(s: Session) -> None:
-    roles = s.fetch("roles", s.c.roles)
-    if roles is None:
-        return
-    choice = ask("[1] Browse roles  [2] Export roles to CSV  [0] Back: ")
-    if choice == "1":
-        browse(roles, "role", view_fn=lambda r: view_role(s.c, r))
-    elif choice == "2":
-        s.export("role", roles)
+    options = ["Browse roles", "Export roles to CSV"]
+    while True:
+        choice = menu_choice(s, "ROLES", options)
+        if choice == 0:
+            return
+        print_section(options[choice - 1])
+        roles = s.fetch("roles", s.c.roles)
+        if roles is None:
+            continue
+        if choice == 1:
+            browse(roles, "role", view_fn=lambda r: view_role(s.c, r))
+        elif choice == 2:
+            s.export("role", roles)
 
 
 def interactive_mode(client: VeracodeAdminClient, output_dir: str) -> None:
-    """Run the interactive menu mode."""
     s = Session(client, output_dir)
     print("Connecting to Veracode...")
     try:
@@ -1748,64 +1985,98 @@ def interactive_mode(client: VeracodeAdminClient, output_dir: str) -> None:
         except KeyboardInterrupt:
             print("\n\nCancelled. Returning to main menu.")
             pause()
-        except ApiError as e:
+        except (ApiError, ValueError) as e:
             print_error(str(e))
             pause()
 
-
-# Command-line mode
 
 def cli_confirm(args: argparse.Namespace, prompt: str, typed_word: Optional[str] = None) -> bool:
     if args.yes:
         return True
     if not sys.stdin.isatty():
-        logger.error("Confirmation required. Re-run with --yes for non-interactive use.")
-        return False
+        raise ConfirmationRequiredError("Confirmation required. Re-run with --yes for non-interactive use.")
     return confirm_typed(typed_word) if typed_word else confirm(prompt)
 
 
 def cli_preview(rows: List[Dict], title: str, dry_run: bool) -> None:
-    logger.info("\n%s (%d item(s))", title, len(rows))
-    logger.info("-" * 55)
+    print(f"\n{title} ({len(rows)} item(s))")
+    print("-" * 55)
     for r in rows[:PREVIEW_LIMIT]:
-        logger.info("  - %s", row_name(r))
+        print(f"  - {row_name(r)}")
     if len(rows) > PREVIEW_LIMIT:
-        logger.info("  ... and %d more", len(rows) - PREVIEW_LIMIT)
-    logger.info("-" * 55)
+        print(f"  ... and {len(rows) - PREVIEW_LIMIT} more")
+    print("-" * 55)
     if dry_run:
-        logger.info("  DRY RUN: no changes will be sent to Veracode.")
+        print("  DRY RUN: no changes will be sent to Veracode.")
 
 
-def cli_select(rows: List[Dict], args: argparse.Namespace, require: bool) -> List[Dict]:
-    """Select rows from --input and/or --filter, then apply attribute filters."""
-    tokens = read_lines(args.input) if getattr(args, "input", None) else []
+def reject_unsupported_flags(args: argparse.Namespace, unsupported: Iterable[Tuple[str, str]]) -> None:
+    for attr, flag in unsupported:
+        if getattr(args, attr, None):
+            raise ValueError(f"{flag} is not valid with '{args.command} {args.action}'.")
+
+
+def cli_select(
+    rows: List[Dict],
+    args: argparse.Namespace,
+    require: bool,
+    *,
+    role_override: Optional[str] = None,
+    team_override: Optional[str] = None,
+) -> List[Dict]:
+    raw_input = getattr(args, "input", None)
+    has_input = bool(raw_input)
+    tokens = read_lines(raw_input) if has_input else []
     pattern = getattr(args, "filter", None)
-    role = getattr(args, "role", "") or ""
-    team = getattr(args, "team", "") or ""
+    role = (getattr(args, "role", "") or "") if role_override is None else role_override
+    team = (getattr(args, "team", "") or "") if team_override is None else team_override
     active = getattr(args, "active", None)
 
-    if require and not tokens and pattern is None and not (role or team or active is not None):
+    if require and not has_input and pattern is None and not (role or team or active is not None):
         raise ValueError("Specify targets with --filter and/or --input (use --filter '*' to target everything).")
 
+    if has_input and not tokens:
+        logger.warning("Input provided no targets; nothing matched.")
+        return []
+
     if tokens:
-        _, missing = match_tokens(rows, tokens)
+        _, missing, ambiguous = match_tokens_detailed(rows, tokens)
         if missing:
             logger.warning("Not found (%d): %s", len(missing), ", ".join(missing))
-    return select(rows, pasted=tokens, wildcard=pattern or ("" if tokens else "*"), role=role, team=team, active=active)
+        if ambiguous:
+            details = ", ".join(f"'{tok}' ({count} matches)" for tok, count in ambiguous.items())
+            if require:
+                raise ValueError(f"Ambiguous target(s): {details}. Use UUIDs instead.")
+            logger.warning("Ambiguous target(s): %s", details)
+
+    return select(
+        rows,
+        pasted=tokens,
+        wildcard=pattern or "",
+        role=role,
+        team=team,
+        active=active,
+    )
 
 
 def cli_teams(c: VeracodeAdminClient, args: argparse.Namespace) -> Optional[List[Result]]:
     if args.action == "list":
+        reject_unsupported_flags(args, [("yes", "--yes")])
         rows = cli_select(c.teams(), args, require=False)
         show_list("team", rows)
         if args.csv:
-            logger.info("\nSaved: %s", export_list("team", rows, args.output))
+            print(f"\nSaved: {export_list('team', rows, args.output)}")
         return None
     if args.action == "create":
+        reject_unsupported_flags(args, [("filter", "--filter"), ("csv", "--csv")])
         names = read_lines(args.input or "")
         if not names:
             raise ValueError("teams create requires --input (file or comma-separated names).")
+        cli_preview([{"team_name": n} for n in names], "Teams to CREATE", c.dry_run)
+        if not cli_confirm(args, "Create these teams?"):
+            return []
         return teams_create(c, names)
+    reject_unsupported_flags(args, [("csv", "--csv")])
     rows = cli_select(c.teams(), args, require=True)
     cli_preview(rows, "Teams to DELETE", c.dry_run)
     if not rows:
@@ -1814,13 +2085,25 @@ def cli_teams(c: VeracodeAdminClient, args: argparse.Namespace) -> Optional[List
 
 
 def cli_users(c: VeracodeAdminClient, args: argparse.Namespace) -> Optional[List[Result]]:
+    role_filter = getattr(args, "role", "") or ""
+    team_filter = getattr(args, "team", "") or ""
+
     if args.action == "list":
-        rows = cli_select(c.users(), args, require=False)
+        reject_unsupported_flags(args, [("yes", "--yes"), ("value", "--value")])
+        base_users, remaining_role, remaining_team = fetch_users_for_filter(c, role=role_filter, team=team_filter)
+        rows = cli_select(
+            base_users,
+            args,
+            require=False,
+            role_override=remaining_role,
+            team_override=remaining_team,
+        )
         show_list("user", rows)
         if args.csv:
-            logger.info("\nSaved: %s", export_list("user", rows, args.output))
+            print(f"\nSaved: {export_list('user', rows, args.output)}")
         return None
 
+    reject_unsupported_flags(args, [("csv", "--csv")])
     value, value_label = args.value, ""
     if args.action in {"add-team", "remove-team"}:
         if not value:
@@ -1836,8 +2119,17 @@ def cli_users(c: VeracodeAdminClient, args: argparse.Namespace) -> Optional[List
                 raise ValueError(f"Unknown role '{value}'. Run 'roles list' to see valid role names.")
         except ApiError:
             logger.warning("Could not verify role name against /roles; continuing.")
+    else:
+        reject_unsupported_flags(args, [("value", "--value")])
 
-    rows = cli_select(c.users(), args, require=True)
+    base_users, remaining_role, remaining_team = fetch_users_for_filter(c, role=role_filter, team=team_filter)
+    rows = cli_select(
+        base_users,
+        args,
+        require=True,
+        role_override=remaining_role,
+        team_override=remaining_team,
+    )
     target = f" -> {value_label or value}" if value else ""
     cli_preview(rows, f"Users to {args.action.upper()}{target}", c.dry_run)
     if not rows:
@@ -1850,24 +2142,35 @@ def cli_users(c: VeracodeAdminClient, args: argparse.Namespace) -> Optional[List
 
 def cli_bus(c: VeracodeAdminClient, args: argparse.Namespace) -> Optional[List[Result]]:
     if args.action == "list":
+        reject_unsupported_flags(args, [("yes", "--yes"), ("source", "--source"), ("target", "--target")])
         rows = cli_select(c.bus(), args, require=False)
         show_list("business unit", rows)
         if args.csv:
-            logger.info("\nSaved: %s", export_list("business unit", rows, args.output))
+            print(f"\nSaved: {export_list('business unit', rows, args.output)}")
         return None
     if args.action == "create":
+        reject_unsupported_flags(
+            args,
+            [("filter", "--filter"), ("csv", "--csv"), ("source", "--source"), ("target", "--target")],
+        )
         names = read_lines(args.input or "")
         if not names:
             raise ValueError("bus create requires --input (file or comma-separated names).")
+        cli_preview([{"bu_name": n} for n in names], "Business units to CREATE", c.dry_run)
+        if not cli_confirm(args, "Create these business units?"):
+            return []
         return bu_create(c, names)
     if args.action == "delete-empty":
+        reject_unsupported_flags(args, [("csv", "--csv"), ("source", "--source"), ("target", "--target")])
         rows = cli_select(c.bus(), args, require=True)
         cli_preview(rows, "Business units to DELETE (only if empty)", c.dry_run)
         if not rows:
             return []
         return bu_delete_empty(c, rows) if cli_confirm(args, "", "DELETE EMPTY") else []
 
-    # add / remove / move
+    reject_unsupported_flags(args, [("filter", "--filter"), ("csv", "--csv")])
+    if args.action != "move":
+        reject_unsupported_flags(args, [("source", "--source")])
     if not args.target:
         raise ValueError(f"bus {args.action} requires --target (business unit name or UUID).")
     tokens = read_lines(args.input or "")
@@ -1882,6 +2185,8 @@ def cli_bus(c: VeracodeAdminClient, args: argparse.Namespace) -> Optional[List[R
         if not args.source:
             raise ValueError("bus move requires --source (business unit name or UUID).")
         source = resolve_one(bus, args.source, "Business unit")
+        if row_id(source) == row_id(target):
+            raise ValueError("Source and target business units must be different.")
         cli_preview(teams, f"Teams to MOVE: {row_name(source)} -> {row_name(target)}", c.dry_run)
         if not cli_confirm(args, "Apply assignment changes?"):
             return []
@@ -1895,20 +2200,20 @@ def cli_bus(c: VeracodeAdminClient, args: argparse.Namespace) -> Optional[List[R
 
 
 def cli_roles(c: VeracodeAdminClient, args: argparse.Namespace) -> Optional[List[Result]]:
+    reject_unsupported_flags(args, [("yes", "--yes")])
     rows = cli_select(c.roles(), args, require=False)
     show_list("role", rows)
     if args.csv:
-        logger.info("\nSaved: %s", export_list("role", rows, args.output))
+        print(f"\nSaved: {export_list('role', rows, args.output)}")
     return None
 
 
 def command_line_mode(args: argparse.Namespace) -> None:
-    """Run in command-line (non-interactive) mode."""
     handlers = {"teams": cli_teams, "users": cli_users, "bus": cli_bus, "roles": cli_roles}
     with VeracodeAdminClient(args.region, args.rate_limit_per_minute, args.dry_run) as client:
         try:
             results = handlers[args.command](client, args)
-        except (ApiError, ValueError) as e:
+        except (ApiError, ValueError, ConfirmationRequiredError) as e:
             logger.error("Error: %s", e)
             sys.exit(1)
 
@@ -1917,10 +2222,10 @@ def command_line_mode(args: argparse.Namespace) -> None:
     print_results(results)
     if not results:
         sys.exit(0)
-    logger.info("\nResults log: %s", write_results_csv(results, args.output, "results"))
+    print(f"\nResults log: {write_results_csv(results, args.output, 'results')}")
     bad = [r for r in results if r.status in {"failed", "skipped"}]
     if bad:
-        logger.info("Failures/skips: %s", write_results_csv(bad, args.output, "failures"))
+        print(f"Failures/skips: {write_results_csv(bad, args.output, 'failures')}")
     sys.exit(1 if any(r.status == "failed" for r in results) else 0)
 
 
@@ -1933,18 +2238,34 @@ GLOBAL_DEFAULTS = {
 
 
 def build_parser() -> argparse.ArgumentParser:
-    # Global options are accepted before or after the subcommand.
     common = argparse.ArgumentParser(add_help=False)
     g = common.add_argument_group("Global Options")
-    g.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS,
-                   help="Preview write requests without sending them")
-    g.add_argument("--region", "-r", choices=list(VeracodeAdminClient.REGIONS), default=argparse.SUPPRESS,
-                   help="Veracode region (default: commercial)")
-    g.add_argument("--output", "-o", default=argparse.SUPPRESS,
-                   help=f"Output directory for CSV files (default: {DEFAULT_OUTPUT_DIR})")
-    g.add_argument("--rate-limit-per-minute", type=int, default=argparse.SUPPRESS,
-                   help=f"Client-side REST rate limit (default: {VERACODE_REST_EFFECTIVE_LIMIT_PER_MINUTE}). "
-                        "Veracode REST documented limit is 500/minute/IP.")
+    g.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Preview write requests without sending them",
+    )
+    g.add_argument(
+        "--region",
+        "-r",
+        choices=list(VeracodeAdminClient.REGIONS),
+        default=argparse.SUPPRESS,
+        help="Veracode region (default: commercial)",
+    )
+    g.add_argument(
+        "--output",
+        "-o",
+        default=argparse.SUPPRESS,
+        help=f"Output directory for CSV files (default: {DEFAULT_OUTPUT_DIR})",
+    )
+    g.add_argument(
+        "--rate-limit-per-minute",
+        type=int,
+        default=argparse.SUPPRESS,
+        help=f"Client-side REST rate limit (default: {VERACODE_REST_EFFECTIVE_LIMIT_PER_MINUTE}). "
+        "Veracode REST documented limit is 500/minute/IP.",
+    )
 
     parser = argparse.ArgumentParser(
         description="Veracode Admin Manager - Identity API administration",
@@ -1964,6 +2285,7 @@ Rate limiting:
   This tool defaults to 450 requests/minute as a safety margin.
         """,
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", metavar="{teams,users,bus,roles}")
 
     def add(kind: str, actions: List[str], help_text: str) -> argparse.ArgumentParser:
@@ -1979,7 +2301,11 @@ Rate limiting:
 
     add("teams", TEAM_ACTIONS, "Manage teams")
     users = add("users", USER_ACTIONS, "Manage users, team membership and roles")
-    users.add_argument("--value", "-v", help="Team name/UUID (add-team/remove-team) or role short name (add-role/remove-role)")
+    users.add_argument(
+        "--value",
+        "-v",
+        help="Team name/UUID (add-team/remove-team) or role short name (add-role/remove-role)",
+    )
     users.add_argument("--role", help="Only users that currently have this role")
     users.add_argument("--team", help="Only users that are members of this team (name or UUID)")
     state = users.add_mutually_exclusive_group()
@@ -1993,12 +2319,18 @@ Rate limiting:
 
 
 def main() -> None:
-    """Main entry point."""
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stderr)
+
     parser = build_parser()
     args = parser.parse_args()
     for key, default in GLOBAL_DEFAULTS.items():
         if not hasattr(args, key):
             setattr(args, key, default)
+
+    if _IMPORT_ERROR is not None:
+        logger.error("Error: Required packages not installed.")
+        logger.error("Please run: pip install -r requirements.txt")
+        sys.exit(1)
 
     if not credentials_present():
         logger.warning("Warning: Veracode API credentials not found.")
