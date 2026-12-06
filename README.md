@@ -122,6 +122,7 @@ If credentials were ever exposed, revoke and regenerate them before use.
 | `--output`, `-o` | Output directory for CSV files (default: `admin_output`) |
 | `--region`, `-r` | Veracode region: `commercial` (default), `european`, or `federal` |
 | `--rate-limit-per-minute` | Client-side REST rate limit (default: `450`) |
+| `--version` | Show tool version and exit |
 
 Global flags (`--dry-run`, `--region`, `--output`, `--rate-limit-per-minute`) work before or after the command.
 
@@ -154,8 +155,8 @@ Input files accept one entry per line or comma-separated values. Blank lines and
 | Role removal | Type `REMOVE` to confirm |
 | BU delete | Only empty units are deleted. Type `DELETE EMPTY` to confirm |
 | Other writes | Preview of targets plus `[y/N]` confirmation |
-| Bulk targeting (CLI) | Write actions require `--filter` or `--input`. Use `--filter '*'` to target everything on purpose |
-| Your own account | `delete`, `deactivate`, `remove-role`, and `remove-team` never apply to the account running the tool |
+| Bulk targeting (CLI) | Write actions require `--filter` or `--input`. When both are given, they intersect (AND). Empty `--input` files match nothing. Use `--filter '*'` to target everything on purpose |
+| Your own account | `delete`, `deactivate`, `remove-role`, and `remove-team` never apply to the account running the tool (fails closed if `/users/self` cannot be verified) |
 | Role changes | Validates key dependencies: `extseclead`/`extcreator` need a scan submission role, `deletescans` needs `extseclead` or `extcreator` |
 | Role names (CLI) | Checked against `/roles` before any change |
 | No-op changes | Users already in the requested state are reported as `skipped` |
@@ -232,7 +233,7 @@ Results columns: `operation`, `target`, `status` (`success`, `dry-run`, `skipped
 | Code | Meaning |
 |------|---------|
 | `0` | Completed with no failures |
-| `1` | Invalid input, API error, or at least one operation failed |
+| `1` | Invalid input, missing non-interactive confirmation (`--yes`), API error, or at least one operation failed |
 | `130` | Interrupted with Ctrl+C |
 
 ---
