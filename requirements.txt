@@ -1,2 +1,2 @@
-requests
-veracode-api-signing
+requests>=2.32.3,<3.0.0
+veracode-api-signing>=24.10.0
